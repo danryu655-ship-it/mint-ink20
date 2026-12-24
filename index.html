@@ -104,6 +104,38 @@
   .status a{color:inherit;font-weight:750;word-break:break-all}
   .counter{text-align:center;color:var(--muted);font-size:.95rem;margin:14px 0 0}
   .counter strong{color:var(--ink);font-size:1.15rem}
+  .history{margin:4px 0 16px}
+  .history h3{font-size:.98rem;margin:0 0 6px}
+  .history-total{
+    margin:0 0 10px;padding:10px 14px;border-radius:12px;
+    background:var(--accent-soft);font-weight:750;font-size:.98rem;
+  }
+  .history-list{list-style:none;margin:0;padding:0}
+  .history-item{padding:12px 0;border-top:1px solid var(--line)}
+  .history-item:first-child{border-top:none;padding-top:2px}
+  .history-head{
+    display:flex;justify-content:space-between;align-items:baseline;gap:12px;flex-wrap:wrap;
+  }
+  .history-head .no{font-weight:800}
+  .history-head .amt{font-weight:800;color:var(--ok)}
+  .history-meta{color:var(--muted);font-size:.88rem;margin-top:2px}
+  .history-hash{
+    font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+    font-size:.9rem;font-weight:650;margin-top:6px;word-break:break-all;
+  }
+  .history-actions{display:flex;gap:8px;margin-top:8px;flex-wrap:wrap}
+  .history-actions button,.history-actions a{
+    width:auto;min-height:40px;padding:8px 14px;border-radius:10px;
+    font-size:.9rem;font-weight:750;text-decoration:none;
+    display:inline-flex;align-items:center;justify-content:center;
+  }
+  .history-actions a{background:var(--surface-2);color:var(--ink);border:1px solid var(--line)}
+  .btn-clear{
+    width:auto;min-height:40px;padding:8px 14px;border-radius:10px;
+    font-size:.88rem;background:transparent;color:var(--bad);
+    border:1px solid var(--line);margin-top:12px;
+  }
+  .btn-clear.armed{background:var(--bad-soft);border-color:transparent}
   .warn-card{background:var(--warn-soft);border-color:transparent;box-shadow:none}
   .warn-card h2{color:var(--warn)}
   .warn-card ul{margin:0;padding-left:20px;display:grid;gap:8px;font-size:.94rem}
@@ -173,8 +205,15 @@
     <dl class="rows">
       <div class="row"><dt>Tx hash</dt><dd id="txHash">—</dd></div>
     </dl>
+    <div class="history" aria-labelledby="historyTitle">
+      <h3 id="historyTitle">Riwayat mint dari halaman ini</h3>
+      <p class="history-total" id="historyTotal">Total: 0 × 1.000 = 0 ink20</p>
+      <ol class="history-list" id="historyList"></ol>
+      <button type="button" class="btn-clear" id="clearHistoryBtn">Hapus riwayat</button>
+      <p class="hint">Riwayat tersimpan di browser ini saja — mint dari browser atau wallet lain tidak ikut tercatat di sini. Menghapus riwayat hanya menghapus daftar lokal ini, transaksi on-chain tetap ada.</p>
+    </div>
     <div class="btn-stack">
-      <button type="button" class="btn-ghost" id="explorerBtn">Lihat di Explorer Ink</button>
+      <button type="button" class="btn-ghost" id="explorerBtn">Lihat tx terakhir di Explorer Ink</button>
       <button type="button" class="btn-primary" id="mintAgainBtn">Mint lagi 1.000</button>
     </div>
     <p class="hint">Tx terkirim bukan berarti inscription sudah terindeks. Saldo ink20 dicek di indexer ink-20, bukan di wallet.</p>
@@ -192,7 +231,7 @@
 
   <footer>
     Ink Mainnet · Chain ID 57073 · RPC rpc-gel.inkonchain.com<br />
-    Halaman ini tidak menyimpan data apa pun dan tidak pernah meminta seed phrase / private key.
+    Riwayat mint hanya tersimpan di browser ini. Halaman ini tidak pernah meminta seed phrase / private key.
   </footer>
 </main>
 
@@ -204,6 +243,7 @@
   var INK_CHAIN_ID = 57073;
   var MINT_DATA = "0x646174613a2c7b2270223a22696e6b2d3230222c226f70223a226d696e74222c227469636b223a22696e6b3230222c22616d74223a2231303030227d";
   var EXPLORER_TX = "https://explorer.inkonchain.com/tx/";
+  var HISTORY_KEY = "mint-ink20-history";
 
   var els = {
     status: document.getElementById("status"),
@@ -222,7 +262,10 @@
     explorerBtn: document.getElementById("explorerBtn"),
     mintAgainBtn: document.getElementById("mintAgainBtn"),
     detectStatus: document.getElementById("detectStatus"),
-    redetectBtn: document.getElementById("redetectBtn")
+    redetectBtn: document.getElementById("redetectBtn"),
+    historyTotal: document.getElementById("historyTotal"),
+    historyList: document.getElementById("historyList"),
+    clearHistoryBtn: document.getElementById("clearHistoryBtn")
   };
 
   var provider = null;
@@ -235,6 +278,9 @@
   var eip6963Providers = []; // { info, provider } dari event EIP-6963
   var searching = false;
   var pollTimer = null;
+  var mintHistory = loadHistory(); // [{hash, time, address, amount}] urut lama → baru
+  var clearArmed = false;
+  var clearTimer = null;
 
   function isUsable(p){
     return !!p && typeof p.request === "function";
@@ -443,6 +489,165 @@
     return a.slice(0, 6) + "…" + a.slice(-4);
   }
 
+  function shortHash(h){
+    if (!h) return "—";
+    return h.slice(0, 10) + "…" + h.slice(-8);
+  }
+
+  // Riwayat mint lokal: hanya tx yang terkirim dari halaman ini di
+  // browser ini. localStorage bisa tidak tersedia (mode privat dsb.),
+  // jadi semua akses dibungkus try/catch dan halaman tetap jalan.
+  function loadHistory(){
+    try{
+      var raw = window.localStorage.getItem(HISTORY_KEY);
+      if (!raw) return [];
+      var parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return [];
+      return parsed.filter(function(entry){
+        return entry &&
+          typeof entry.hash === "string" &&
+          /^0x[0-9a-fA-F]{64}$/.test(entry.hash) &&
+          typeof entry.time === "number" && isFinite(entry.time);
+      }).map(function(entry){
+        return {
+          hash: entry.hash,
+          time: entry.time,
+          address: (typeof entry.address === "string" &&
+            /^0x[0-9a-fA-F]{40}$/.test(entry.address)) ? entry.address : "",
+          amount: 1000
+        };
+      });
+    }catch(e){
+      return [];
+    }
+  }
+
+  function saveHistory(){
+    try{
+      window.localStorage.setItem(HISTORY_KEY, JSON.stringify(mintHistory));
+    }catch(e){ /* riwayat sesi ini tetap tampil walau gagal tersimpan */ }
+  }
+
+  function formatMintTime(time){
+    try{
+      return new Date(time).toLocaleString("id-ID", {
+        day: "2-digit", month: "short", year: "numeric",
+        hour: "2-digit", minute: "2-digit", second: "2-digit"
+      });
+    }catch(e){
+      return new Date(time).toString();
+    }
+  }
+
+  function renderHistory(){
+    var n = mintHistory.length;
+    els.historyTotal.textContent =
+      "Total: " + n + " × 1.000 = " + (n * 1000).toLocaleString("id-ID") + " ink20";
+    els.resultCard.hidden = n === 0;
+    if (n === 0){
+      lastTxHash = null;
+      els.txHash.textContent = "—";
+      els.historyList.innerHTML = "";
+      return;
+    }
+    lastTxHash = mintHistory[n - 1].hash;
+    els.txHash.textContent = shortAddr(lastTxHash);
+    // Terbaru di atas, nomor urut tetap kronologis (#1 = mint pertama).
+    var html = "";
+    for (var i = n - 1; i >= 0; i--){
+      var entry = mintHistory[i];
+      var sender = entry.address ? shortAddr(entry.address) : "alamat tidak tercatat";
+      var walletLabel = "";
+      if (account && entry.address){
+        walletLabel = entry.address.toLowerCase() === account.toLowerCase()
+          ? " · wallet ini"
+          : " · wallet lain";
+      }
+      html +=
+        "<li class=\"history-item\">" +
+          "<div class=\"history-head\">" +
+            "<span class=\"no\">Mint #" + (i + 1) + "</span>" +
+            "<span class=\"amt\">+1.000 ink20</span>" +
+          "</div>" +
+          "<div class=\"history-meta\">" + escHtml(formatMintTime(entry.time)) +
+            " · dari " + escHtml(sender) + escHtml(walletLabel) + "</div>" +
+          "<div class=\"history-hash\">" + escHtml(shortHash(entry.hash)) + "</div>" +
+          "<div class=\"history-actions\">" +
+            "<button type=\"button\" class=\"btn-ghost\" data-copy-hash=\"" +
+              escHtml(entry.hash) + "\">Salin tx hash</button>" +
+            "<a href=\"" + EXPLORER_TX + escHtml(entry.hash) +
+              "\" target=\"_blank\" rel=\"noopener noreferrer\">Explorer Ink ↗</a>" +
+          "</div>" +
+        "</li>";
+    }
+    els.historyList.innerHTML = html;
+  }
+
+  function recordMint(txHash, fromAddress){
+    var exists = mintHistory.some(function(entry){
+      return entry.hash.toLowerCase() === txHash.toLowerCase();
+    });
+    if (!exists){
+      mintHistory.push({
+        hash: txHash,
+        time: Date.now(),
+        address: fromAddress || "",
+        amount: 1000
+      });
+      saveHistory();
+    }
+    renderHistory();
+  }
+
+  function copyText(text, done){
+    function fallback(){
+      try{
+        var ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        var ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+        done(ok);
+      }catch(e){ done(false); }
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText){
+      navigator.clipboard.writeText(text).then(
+        function(){ done(true); },
+        fallback
+      );
+    } else {
+      fallback();
+    }
+  }
+
+  function disarmClear(){
+    clearArmed = false;
+    if (clearTimer){ clearTimeout(clearTimer); clearTimer = null; }
+    els.clearHistoryBtn.textContent = "Hapus riwayat";
+    els.clearHistoryBtn.classList.remove("armed");
+  }
+
+  function clearHistory(){
+    if (!clearArmed){
+      // Konfirmasi dua ketukan di dalam halaman (dialog bawaan browser
+      // tidak jalan di semua browser dApp).
+      clearArmed = true;
+      els.clearHistoryBtn.textContent = "Yakin? Ketuk lagi untuk hapus riwayat lokal";
+      els.clearHistoryBtn.classList.add("armed");
+      clearTimer = setTimeout(disarmClear, 5000);
+      return;
+    }
+    disarmClear();
+    mintHistory = [];
+    try{ window.localStorage.removeItem(HISTORY_KEY); }catch(e){}
+    renderHistory();
+    render();
+    setStatus("info", "Riwayat lokal dihapus. Transaksi mint on-chain tidak berubah — tetap bisa dicek di Explorer Ink.");
+  }
+
   function setStatus(kind, html){
     els.status.className = "status show " + kind;
     els.status.innerHTML = html;
@@ -518,6 +723,7 @@
     els.mintBtn.disabled = busy || !provider || !account;
     els.mintAgainBtn.disabled = busy || !provider || !account;
     els.counter.textContent = String(mintCount);
+    renderHistory();
   }
 
   function refreshBalance(){
@@ -655,10 +861,8 @@
       })
       .then(function(txHash){
         if (!txHash) return; // mint dibatalkan karena jaringan salah
-        lastTxHash = txHash;
         mintCount += 1;
-        els.txHash.textContent = shortAddr(txHash);
-        els.resultCard.hidden = false;
+        recordMint(txHash, account); // masuk riwayat + tersimpan lokal
         setStatus("ok", "Mint terkirim ✓ Tx hash: <a href=\"" + EXPLORER_TX + txHash + "\" target=\"_blank\" rel=\"noopener noreferrer\">" + txHash + "</a><br />Tunggu tx terkonfirmasi, lalu cek saldo ink20 di indexer ink-20.");
         refreshBalance();
         els.resultCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -695,6 +899,20 @@
   els.mintAgainBtn.addEventListener("click", mint);
   els.explorerBtn.addEventListener("click", function(){
     if (lastTxHash) window.open(EXPLORER_TX + lastTxHash, "_blank", "noopener");
+  });
+  els.clearHistoryBtn.addEventListener("click", clearHistory);
+  els.historyList.addEventListener("click", function(event){
+    var btn = event.target.closest ? event.target.closest("[data-copy-hash]") : null;
+    if (!btn) return;
+    var hash = btn.getAttribute("data-copy-hash");
+    copyText(hash, function(ok){
+      if (ok){
+        btn.textContent = "Tersalin ✓";
+        setTimeout(function(){ btn.textContent = "Salin tx hash"; }, 2000);
+      } else {
+        setStatus("err", "Gagal menyalin otomatis. Tx hash-nya: " + hash);
+      }
+    });
   });
 
   render();
